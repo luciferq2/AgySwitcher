@@ -76,6 +76,10 @@ $csc = "$env:windir\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 
 ## 更新日志
 
+### v1.1.2
+
+- 修复 GitHub Actions 的源码和输出路径，恢复 Windows 发布包构建。
+
 ### v1.1.1
 
 - 支持删除本地快照，保存新快照时兼容 Antigravity 统一凭据目标。

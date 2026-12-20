@@ -21,14 +21,14 @@ jobs:
           $csc = "$env:windir\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
           if (-not (Test-Path $csc)) { throw "未找到 csc.exe: $csc" }
           & $csc /nologo /target:winexe /optimize+ `
-            /win32icon:"$PSScriptRoot\AgySwitcher.ico" `
-            /out:"$PSScriptRoot\AgySwitcher.exe" `
+            /win32icon:"$env:GITHUB_WORKSPACE\AgySwitcher.ico" `
+            /out:"$env:GITHUB_WORKSPACE\AgySwitcher.exe" `
             /r:System.Windows.Forms.dll `
             /r:System.Drawing.dll `
             /r:System.Security.dll `
             /r:System.Web.Extensions.dll `
             /r:System.Management.dll `
-            "$PSScriptRoot\AgySwitcher.cs"
+            "$env:GITHUB_WORKSPACE\AgySwitcher.cs"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package Portable Zip
