@@ -17,6 +17,12 @@ using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
+[assembly: AssemblyTitle("AgySwitcher")]
+[assembly: AssemblyProduct("AgySwitcher")]
+[assembly: AssemblyVersion(AgySwitcher.Program.ReleaseVersion + ".0")]
+[assembly: AssemblyFileVersion(AgySwitcher.Program.ReleaseVersion + ".0")]
+[assembly: AssemblyInformationalVersion(AgySwitcher.Program.ReleaseVersion)]
+
 namespace AgySwitcher
 {
     public class CredProfile
@@ -803,6 +809,21 @@ namespace AgySwitcher
             }
         }
 
+        public static void SaveForProfile(string name, CredProfile profile, QuotaSummary summary)
+        {
+            if (string.IsNullOrEmpty(name) || profile == null ||
+                string.IsNullOrEmpty(profile.EncryptedBlob) || summary == null)
+                return;
+
+            var cache = new SavedQuota
+            {
+                SnapshotKey = SnapshotKey(profile),
+                CheckedAtUtc = DateTime.UtcNow,
+                Summary = summary
+            };
+            Write(name, cache);
+        }
+
         public static void Delete(string name)
         {
             try { File.Delete(CachePath(name)); }
@@ -889,10 +910,13 @@ namespace AgySwitcher
             double clamped = Math.Max(0.0, Math.Min(1.0, fraction.Value));
             if (clamped <= 0.005)
             {
-                // Draw subtle red ring indicator when 0%
-                using (var zeroPen = new Pen(Color.FromArgb(120, 239, 68, 68), strokeWidth))
+                // Leave the gray track empty and mark 12 o'clock with a small red dot for 0%.
+                float dotDiameter = strokeWidth * 1.3f;
+                float dotX = rect.X + (rect.Width - dotDiameter) / 2f;
+                float dotY = rect.Y - dotDiameter / 2f;
+                using (var dotBrush = new SolidBrush(Color.FromArgb(239, 68, 68)))
                 {
-                    g.DrawEllipse(zeroPen, rect);
+                    g.FillEllipse(dotBrush, dotX, dotY, dotDiameter, dotDiameter);
                 }
                 return;
             }
@@ -987,13 +1011,92 @@ namespace AgySwitcher
             if (executable == null)
                 return new QuotaSummary { Text = "未找到 Antigravity CLI（需要 agy 1.5.22 或以上）" };
 
+            return RunAgyUsage(executable, "usage --json", null);
+        }
+
+        public static QuotaSummary FetchQuotaForProfile(CredProfile profile)
+        {
+            string executable = FindAgyExe();
+            if (executable == null)
+                return new QuotaSummary { Text = "未找到 Antigravity CLI（需要 agy 1.5.22 或以上）" };
+
+            if (profile == null || string.IsNullOrEmpty(profile.EncryptedBlob))
+                return new QuotaSummary { Text = "快照缺少有效凭据" };
+
+            byte[] rawBlob = null;
+            string tempRoot = Path.Combine(Path.GetTempPath(), "AgySwitcher-quota-" + Guid.NewGuid().ToString("N"));
+            string cliDir = Path.Combine(tempRoot, ".gemini", "antigravity-cli");
+            string tokenPath = Path.Combine(cliDir, "antigravity-oauth-token");
+            try
+            {
+                byte[] protectedBytes = Convert.FromBase64String(profile.EncryptedBlob);
+                rawBlob = ProtectedData.Unprotect(protectedBytes, null, DataProtectionScope.CurrentUser);
+                if (rawBlob == null || rawBlob.Length == 0)
+                    return new QuotaSummary { Text = "快照凭据为空" };
+
+                Directory.CreateDirectory(cliDir);
+                File.WriteAllBytes(tokenPath, rawBlob);
+                // Seed update-check debounce marker so isolated runs don't trigger background auto-update.
+                File.WriteAllBytes(Path.Combine(cliDir, "last_check.timestamp"), new byte[0]);
+
+                return RunAgyUsage(executable, "--no-server usage --json", tempRoot);
+            }
+            catch (FormatException)
+            {
+                return new QuotaSummary { Text = "快照凭据格式无效" };
+            }
+            catch (CryptographicException)
+            {
+                return new QuotaSummary { Text = "无法解密快照凭据（请在保存该快照的 Windows 用户下运行）" };
+            }
+            catch (Exception ex)
+            {
+                return new QuotaSummary { Text = "隔离查询失败：" + ex.Message };
+            }
+            finally
+            {
+                if (rawBlob != null) Array.Clear(rawBlob, 0, rawBlob.Length);
+                CleanupTempProfile(tokenPath, tempRoot);
+            }
+        }
+
+        private static void CleanupTempProfile(string tokenPath, string tempRoot)
+        {
+            // Always delete the token file first with brief retries so credentials do not linger on disk.
+            for (int i = 0; i < 4; i++)
+            {
+                try
+                {
+                    if (File.Exists(tokenPath)) File.Delete(tokenPath);
+                    break;
+                }
+                catch (IOException) { Thread.Sleep(200); }
+                catch (UnauthorizedAccessException) { break; }
+            }
+
+            for (int i = 0; i < 2; i++)
+            {
+                try
+                {
+                    if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, true);
+                    break;
+                }
+                catch (IOException) { Thread.Sleep(300); }
+                catch (UnauthorizedAccessException) { break; }
+            }
+        }
+
+        private static QuotaSummary RunAgyUsage(string executable, string arguments, string isolatedHome)
+        {
             var output = new StringBuilder();
             var errors = new StringBuilder();
             using (var process = new Process())
             {
-                process.StartInfo = new ProcessStartInfo(executable, "usage --json")
+                var psi = new ProcessStartInfo(executable, arguments)
                 {
-                    WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                    WorkingDirectory = !string.IsNullOrEmpty(isolatedHome)
+                        ? isolatedHome
+                        : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
                     UseShellExecute = false,
                     CreateNoWindow = true,
                     RedirectStandardInput = true,
@@ -1002,6 +1105,25 @@ namespace AgySwitcher
                     StandardOutputEncoding = Encoding.UTF8,
                     StandardErrorEncoding = Encoding.UTF8
                 };
+
+                if (!string.IsNullOrEmpty(isolatedHome))
+                {
+                    // Force agy to read only the isolated temp token file instead of Windows Credential Manager.
+                    psi.EnvironmentVariables["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1";
+                    // Prevent detached background auto-updater subprocesses (which flash console windows and lock temp files).
+                    psi.EnvironmentVariables["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true";
+                    psi.EnvironmentVariables["HOME"] = isolatedHome;
+                    psi.EnvironmentVariables["USERPROFILE"] = isolatedHome;
+                    psi.EnvironmentVariables["XDG_CONFIG_HOME"] = isolatedHome;
+                    psi.EnvironmentVariables["APPDATA"] = isolatedHome;
+                    psi.EnvironmentVariables["LOCALAPPDATA"] = isolatedHome;
+                    if (psi.EnvironmentVariables.ContainsKey("AGY_ADC_AUTH"))
+                        psi.EnvironmentVariables.Remove("AGY_ADC_AUTH");
+                    if (psi.EnvironmentVariables.ContainsKey("GEMINI_API_KEY"))
+                        psi.EnvironmentVariables.Remove("GEMINI_API_KEY");
+                }
+
+                process.StartInfo = psi;
                 process.OutputDataReceived += (sender, args) => output.AppendLine(args.Data);
                 process.ErrorDataReceived += (sender, args) => errors.AppendLine(args.Data);
                 process.Start();
@@ -1165,6 +1287,8 @@ namespace AgySwitcher
         private Label _lblGeminiQuota;
         private bool _quotaRefreshPending;
         private int _quotaGeneration;
+        private readonly HashSet<string> _refreshingProfiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string> _lastQuotaErrors = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private readonly ToolTip _quotaToolTip = new ToolTip();
 
         public MainForm()
@@ -1176,13 +1300,18 @@ namespace AgySwitcher
             }
 
             AutoScaleMode = AutoScaleMode.Dpi;
-            Text = "Antigravity 账号切换器";
+            Text = "Antigravity 账号切换器 v" + Program.ReleaseVersion;
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
             ClientSize = new Size(S(660), S(560));
             MinimumSize = new Size(S(560), S(450));
             StartPosition = FormStartPosition.CenterScreen;
             Font = new Font("Microsoft YaHei UI", 9.5F);
             BackColor = BgCanvas;
+
+            _quotaToolTip.InitialDelay = 200;
+            _quotaToolTip.ReshowDelay = 100;
+            _quotaToolTip.AutoPopDelay = 15000;
+            _quotaToolTip.ShowAlways = true;
 
             _config = SwitcherCore.LoadConfig();
             BuildUi();
@@ -1339,7 +1468,7 @@ namespace AgySwitcher
                 SetFooter("已尝试关闭 Antigravity 进程。", false);
             });
             var btnShortcut = MakeButton("生成一键快捷方式", false, (s, e) => CreateQuickSwitchShortcuts());
-            _btnRefreshQuota = MakeButton("刷新 Gemini 额度", false, (s, e) => RefreshGeminiQuotaAsync());
+            _btnRefreshQuota = MakeButton("刷新全部额度", false, (s, e) => RefreshGeminiQuotaAsync());
 
             actionRow.Controls.Add(btnNext);
             actionRow.Controls.Add(_btnKillApp);
@@ -1358,7 +1487,7 @@ namespace AgySwitcher
                 AutoSize = true,
                 Anchor = AnchorStyles.Left,
                 Margin = Padding.Empty,
-                Text = "切换到账号后自动查询 Gemini 额度"
+                Text = "正在准备同时查询所有已保存账号的 Gemini 额度（悬停卡片查看重置时间）"
             };
             quotaRow.Controls.Add(_lblGeminiQuota);
 
@@ -1610,6 +1739,7 @@ namespace AgySwitcher
         private void RefreshProfiles()
         {
             _profilePanel.SuspendLayout();
+            _quotaToolTip.RemoveAll();
             foreach (Control oldCard in _profilePanel.Controls.Cast<Control>().ToArray())
                 oldCard.Dispose();
 
@@ -1737,23 +1867,56 @@ namespace AgySwitcher
 
                     var cachedQuota = ProfileQuotaCache.Read(name, data);
                     var summary = cachedQuota != null ? cachedQuota.Summary : null;
+                    bool isRefreshing = _refreshingProfiles.Contains(name);
+                    string lastError;
+                    bool hasLastError = _lastQuotaErrors.TryGetValue(name, out lastError);
                     var ring = new QuotaRingControl(_dpiScale)
                     {
                         Anchor = AnchorStyles.Left,
                         Margin = new Padding(0, 0, S(10), 0)
                     };
                     ring.SetState(summary);
+
+                    string quotaText;
+                    if (summary != null)
+                        quotaText = isRefreshing ? summary.Text + "（刷新中…）" : summary.Text;
+                    else
+                        quotaText = isRefreshing ? "正在查询额度…" : (hasLastError ? lastError : "额度未查询");
+
                     var quotaLabel = new Label
                     {
-                        Text = summary != null ? summary.Text : "额度未查询",
+                        Text = quotaText,
                         AutoSize = true,
                         Margin = new Padding(0, 0, 0, S(3)),
-                        ForeColor = Color.FromArgb(71, 85, 105)
+                        ForeColor = (summary == null && hasLastError)
+                            ? Color.Crimson
+                            : Color.FromArgb(71, 85, 105)
                     };
-                    string tip = summary != null
-                        ? summary.TooltipText + "\n上次查询：" + cachedQuota.CheckedAtUtc.ToLocalTime().ToString("MM-dd HH:mm")
-                        : "切换到此账号后查询 Gemini 5 小时和周额度";
+
+                    string tip;
+                    if (summary != null)
+                    {
+                        string baseTip = !string.IsNullOrEmpty(summary.TooltipText) ? summary.TooltipText : summary.Text;
+                        tip = baseTip + "\n上次查询：" + cachedQuota.CheckedAtUtc.ToLocalTime().ToString("MM-dd HH:mm");
+                        if (hasLastError) tip += "\n最近刷新失败：" + lastError;
+                    }
+                    else if (hasLastError)
+                    {
+                        tip = "查询失败：" + lastError;
+                    }
+                    else
+                    {
+                        tip = "点击「刷新全部额度」查询 Gemini 5 小时和周额度及重置时间";
+                    }
+
                     _quotaToolTip.SetToolTip(ring, tip);
+                    _quotaToolTip.SetToolTip(quotaLabel, tip);
+                    _quotaToolTip.SetToolTip(lblTitle, tip);
+                    _quotaToolTip.SetToolTip(lblEmail, tip);
+                    _quotaToolTip.SetToolTip(lblMeta, tip);
+                    _quotaToolTip.SetToolTip(card, tip);
+                    _quotaToolTip.SetToolTip(inner, tip);
+                    _quotaToolTip.SetToolTip(textStack, tip);
 
                     textStack.Controls.Add(lblTitle, 0, 0);
                     textStack.Controls.Add(lblEmail, 0, 1);
@@ -1983,67 +2146,159 @@ namespace AgySwitcher
         private void RefreshGeminiQuotaAsync()
         {
             if (_quotaRefreshPending) return;
+            var names = SwitcherCore.GetSortedProfileNames();
             _quotaRefreshPending = true;
             int generation = _quotaGeneration;
             _btnRefreshQuota.Enabled = false;
-            _lblGeminiQuota.Text = "正在查询当前账号的 Gemini 额度…";
 
-            ThreadPool.QueueUserWorkItem(_ =>
+            if (names.Count == 0)
             {
-                string message;
-                try
+                _lblGeminiQuota.Text = "正在查询当前账号的 Gemini 额度…";
+                ThreadPool.QueueUserWorkItem(_ =>
                 {
-                    string beforeTarget;
-                    var before = SwitcherCore.ReadCurrentCredential(out beforeTarget);
-                    var result = QuotaHelper.FetchCurrentQuota();
-                    message = result.Text;
-                    if (result.Success && (result.FiveHourFraction.HasValue || result.WeeklyFraction.HasValue))
+                    string message;
+                    try
                     {
-                        string afterTarget;
-                        var after = SwitcherCore.ReadCurrentCredential(out afterTarget);
-                        if (before != null && after != null && beforeTarget == afterTarget &&
-                            ProfileQuotaCache.MatchesAccount(before.Blob, after.Blob))
+                        var result = QuotaHelper.FetchCurrentQuota();
+                        message = result.Success
+                            ? "当前登录 · " + result.Text + "（未匹配快照）"
+                            : result.Text;
+                    }
+                    catch (Exception)
+                    {
+                        message = "无法读取当前登录的 Gemini 额度";
+                    }
+
+                    if (IsDisposed || !IsHandleCreated) return;
+                    try
+                    {
+                        BeginInvoke((Action)(() =>
                         {
-                            int matched = ProfileQuotaCache.SaveForMatchingProfiles(afterTarget, after.Blob, result);
-                            message = matched > 0
-                                ? "当前账号的 Gemini 额度已更新"
-                                : "当前登录 · " + result.Text + "（未匹配快照）";
+                            _quotaRefreshPending = false;
+                            if (generation != _quotaGeneration)
+                            {
+                                RefreshGeminiQuotaAsync();
+                                return;
+                            }
+                            _btnRefreshQuota.Enabled = true;
+                            _lblGeminiQuota.Text = message;
+                            RefreshProfiles();
+                        }));
+                    }
+                    catch (InvalidOperationException) { }
+                });
+                return;
+            }
+
+            _refreshingProfiles.Clear();
+            foreach (string n in names) _refreshingProfiles.Add(n);
+            _lblGeminiQuota.Text = string.Format("正在同时查询 {0} 个账号的 Gemini 额度…", names.Count);
+            RefreshProfiles();
+
+            int total = names.Count;
+            int remaining = total;
+            int succeeded = 0;
+            int failed = 0;
+            var gate = new SemaphoreSlim(Math.Min(4, total));
+
+            foreach (string profileName in names)
+            {
+                string capturedName = profileName;
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    string errText = null;
+                    bool ok = false;
+                    try
+                    {
+                        gate.Wait();
+                        string file = SwitcherCore.GetProfileFilePath(capturedName);
+                        var profile = SwitcherCore.Json.Deserialize<CredProfile>(File.ReadAllText(file, Encoding.UTF8));
+                        var result = QuotaHelper.FetchQuotaForProfile(profile);
+                        if (result != null && result.Success &&
+                            (result.FiveHourFraction.HasValue || result.WeeklyFraction.HasValue))
+                        {
+                            if (File.Exists(file))
+                                ProfileQuotaCache.SaveForProfile(capturedName, profile, result);
+                            ok = true;
                         }
                         else
                         {
-                            message = "无法确认查询期间的登录账号，请重新刷新额度";
+                            errText = result != null && !string.IsNullOrEmpty(result.Text)
+                                ? result.Text
+                                : "未获取到 Gemini 额度数据";
                         }
                     }
-                }
-                catch (Exception)
-                {
-                    message = "无法读取当前登录的 Gemini 额度";
-                }
-
-                if (IsDisposed || !IsHandleCreated) return;
-                try
-                {
-                    BeginInvoke((Action)(() =>
+                    catch (Exception ex)
                     {
-                        _quotaRefreshPending = false;
-                        if (generation != _quotaGeneration)
+                        errText = "查询失败：" + ex.Message;
+                    }
+                    finally
+                    {
+                        gate.Release();
+                    }
+
+                    if (ok) Interlocked.Increment(ref succeeded);
+                    else Interlocked.Increment(ref failed);
+                    int left = Interlocked.Decrement(ref remaining);
+
+                    if (IsDisposed || !IsHandleCreated)
+                    {
+                        if (left == 0) gate.Dispose();
+                        return;
+                    }
+
+                    try
+                    {
+                        BeginInvoke((Action)(() =>
                         {
-                            RefreshGeminiQuotaAsync();
-                            return;
-                        }
-                        _btnRefreshQuota.Enabled = true;
-                        _lblGeminiQuota.Text = message;
-                        RefreshProfiles();
-                    }));
-                }
-                catch (InvalidOperationException) { }
-            });
+                            _refreshingProfiles.Remove(capturedName);
+                            if (ok) _lastQuotaErrors.Remove(capturedName);
+                            else _lastQuotaErrors[capturedName] = errText;
+
+                            if (left > 0)
+                            {
+                                _lblGeminiQuota.Text = string.Format(
+                                    "正在同时查询 Gemini 额度… ({0}/{1} 完成)", total - left, total);
+                                RefreshProfiles();
+                                return;
+                            }
+
+                            gate.Dispose();
+                            _quotaRefreshPending = false;
+                            if (generation != _quotaGeneration)
+                            {
+                                RefreshGeminiQuotaAsync();
+                                return;
+                            }
+
+                            _btnRefreshQuota.Enabled = true;
+                            if (failed == 0)
+                            {
+                                _lblGeminiQuota.Text = string.Format(
+                                    "已同时更新 {0} 个账号的 Gemini 额度（悬停卡片查看重置时间）", succeeded);
+                            }
+                            else
+                            {
+                                _lblGeminiQuota.Text = string.Format(
+                                    "额度查询完成：成功 {0}/{1}，失败 {2}（悬停卡片查看详情）", succeeded, total, failed);
+                            }
+                            RefreshProfiles();
+                        }));
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        if (left == 0) gate.Dispose();
+                    }
+                });
+            }
         }
 
     }
 
     internal static class Program
     {
+        internal const string ReleaseVersion = "1.1.4";
+
         [DllImport("user32.dll")]
         private static extern bool SetProcessDPIAware();
 
