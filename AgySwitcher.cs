@@ -1,13 +1,13 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Management;
-using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -27,6 +27,7 @@ namespace AgySwitcher
         public string SavedAt { get; set; }
         public string Email { get; set; }
         public string Remark { get; set; }
+        public string CredentialTarget { get; set; }
     }
 
     public class SwitcherConfig
@@ -76,7 +77,9 @@ namespace AgySwitcher
             IntPtr credPtr;
             if (!CredRead(target, 1, 0, out credPtr))
             {
-                return null;
+                int error = Marshal.GetLastWin32Error();
+                if (error == 1168) return null; // ERROR_NOT_FOUND
+                throw new Win32Exception(error);
             }
             try
             {
@@ -340,7 +343,9 @@ namespace AgySwitcher
 
     internal static class SwitcherCore
     {
-        public const string TargetName = "gemini:antigravity";
+        public const string LegacyTarget = "gemini:antigravity";
+        public const string UnifiedTarget = "gemini:antigravity-unified";
+        private const string SwitchLockName = @"Local\AgySwitcher_Switch_Lock";
         public static readonly string VaultDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
             ".agy-profiles");
@@ -406,7 +411,77 @@ namespace AgySwitcher
 
         public static string GetProfileFilePath(string profileName)
         {
+            if (string.IsNullOrWhiteSpace(profileName) ||
+                profileName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            {
+                throw new ArgumentException("快照编号无效。");
+            }
             return Path.Combine(VaultDir, profileName + ".cred.json");
+        }
+
+        public static WinCredHelper.CredRecord ReadCurrentCredential(out string target)
+        {
+            target = UnifiedTarget;
+            var credential = WinCredHelper.ReadGeneric(target);
+            if (credential != null) return credential;
+
+            target = LegacyTarget;
+            return WinCredHelper.ReadGeneric(target);
+        }
+
+        public static string GetRestoreTarget(CredProfile profile, string activeTarget)
+        {
+            string target = string.IsNullOrEmpty(profile.CredentialTarget)
+                ? LegacyTarget : profile.CredentialTarget;
+            if (target != UnifiedTarget && target != LegacyTarget)
+                throw new InvalidDataException("快照使用了未知的凭据目标。");
+            if (activeTarget != null && target != activeTarget)
+                throw new InvalidOperationException("此快照的凭据格式与当前客户端不同。请登录该账号后重新保存快照。");
+            return target;
+        }
+
+        public static void SaveNewProfile(string profileName, CredProfile profile)
+        {
+            string destination = GetProfileFilePath(profileName);
+            Directory.CreateDirectory(VaultDir);
+            string temporary = Path.Combine(VaultDir, Guid.NewGuid().ToString("N") + ".tmp");
+            try
+            {
+                File.WriteAllText(temporary, Json.Serialize(profile), Encoding.UTF8);
+                File.Move(temporary, destination);
+            }
+            finally
+            {
+                File.Delete(temporary);
+            }
+        }
+
+        public static SwitcherConfig DeleteProfile(string profileName)
+        {
+            using (var mutex = new Mutex(false, SwitchLockName))
+            {
+                bool acquired;
+                try { acquired = mutex.WaitOne(0); }
+                catch (AbandonedMutexException) { acquired = true; }
+                if (!acquired)
+                    throw new InvalidOperationException("账号正在切换，请稍后再删除。");
+
+                try
+                {
+                    var config = LoadConfig();
+                    File.Delete(GetProfileFilePath(profileName));
+                    if (string.Equals(config.LastActiveProfile, profileName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        config.LastActiveProfile = null;
+                        SaveConfig(config);
+                    }
+                    return config;
+                }
+                finally
+                {
+                    mutex.ReleaseMutex();
+                }
+            }
         }
 
         public static string ResolveNextProfileName(SwitcherConfig cfg, out string error)
@@ -499,13 +574,13 @@ namespace AgySwitcher
             Action<string> onProgress,
             out string resultMessage)
         {
-            bool createdNew;
-            using (var mutex = new Mutex(false, @"Local\AgySwitcher_Switch_Lock", out createdNew))
+            using (var mutex = new Mutex(false, SwitchLockName))
             {
                 bool acquired = false;
                 try
                 {
-                    acquired = mutex.WaitOne(0);
+                    try { acquired = mutex.WaitOne(0); }
+                    catch (AbandonedMutexException) { acquired = true; }
                     if (!acquired)
                     {
                         resultMessage = "已有切换任务正在执行，请勿重复点击。";
@@ -519,6 +594,13 @@ namespace AgySwitcher
                         return false;
                     }
 
+                    var data = Json.Deserialize<CredProfile>(File.ReadAllText(filePath, Encoding.UTF8));
+                    string activeTarget;
+                    var current = ReadCurrentCredential(out activeTarget);
+                    string target = GetRestoreTarget(data, current != null ? activeTarget : null);
+                    byte[] protectedBytes = Convert.FromBase64String(data.EncryptedBlob);
+                    byte[] rawBlob = ProtectedData.Unprotect(protectedBytes, null, DataProtectionScope.CurrentUser);
+
                     var captured = LaunchHelper.CaptureRunningMainProcess() ?? preCaptured;
 
                     if (GetAntigravityProcesses().Count > 0)
@@ -531,11 +613,7 @@ namespace AgySwitcher
                         }
                     }
 
-                    var data = Json.Deserialize<CredProfile>(File.ReadAllText(filePath, Encoding.UTF8));
-                    byte[] protectedBytes = Convert.FromBase64String(data.EncryptedBlob);
-                    byte[] rawBlob = ProtectedData.Unprotect(protectedBytes, null, DataProtectionScope.CurrentUser);
-
-                    WinCredHelper.WriteGeneric(TargetName, data.UserName, rawBlob, data.Persist);
+                    WinCredHelper.WriteGeneric(target, data.UserName, rawBlob, data.Persist);
 
                     cfg.LastActiveProfile = profileName;
                     SaveConfig(cfg);
@@ -612,14 +690,10 @@ namespace AgySwitcher
     {
         public bool Success { get; set; }
         public bool IsLoading { get; set; }
-        public bool HasExhausted { get; set; }
-        public bool AllExhausted { get; set; }
         public double? FiveHourFraction { get; set; }
         public string FiveHourReset { get; set; }
         public double? WeeklyFraction { get; set; }
         public string WeeklyReset { get; set; }
-        public double? GeminiFraction { get; set; }
-        public string GeminiReset { get; set; }
         public string Text { get; set; }
         public string TooltipText { get; set; }
     }
@@ -630,7 +704,6 @@ namespace AgySwitcher
         private double? _innerFraction;
         private bool _isLoading;
         private bool _hasError;
-        private bool _isActiveCard;
         private readonly float _scale;
 
         public QuotaRingControl(float dpiScale)
@@ -648,9 +721,8 @@ namespace AgySwitcher
             Cursor = Cursors.Hand;
         }
 
-        public void SetState(QuotaSummary summary, bool isActiveCard)
+        public void SetState(QuotaSummary summary)
         {
-            _isActiveCard = isActiveCard;
             if (summary == null)
             {
                 _isLoading = false;
@@ -676,8 +748,8 @@ namespace AgySwitcher
             {
                 _isLoading = false;
                 _hasError = false;
-                // Outer ring = Gemini 5h, Inner ring = Gemini weekly (Claude not shown on rings)
-                _outerFraction = summary.GeminiFraction ?? summary.FiveHourFraction;
+                // Outer ring = Gemini 5h, inner ring = Gemini weekly
+                _outerFraction = summary.FiveHourFraction;
                 _innerFraction = summary.WeeklyFraction;
             }
             Invalidate();
@@ -767,9 +839,7 @@ namespace AgySwitcher
             float outerRadius = (size / 2f) - outerStroke * 0.85f - 2f * _scale;
             float innerRadius = outerRadius - outerStroke - 3.6f * _scale;
 
-            Color trackColor = _isActiveCard
-                ? Color.FromArgb(214, 226, 245)
-                : Color.FromArgb(229, 234, 241);
+            Color trackColor = Color.FromArgb(226, 232, 240);
 
             if (_hasError)
             {
@@ -798,23 +868,45 @@ namespace AgySwitcher
 
     internal static class QuotaHelper
     {
-        private class OAuthClientPair
+        public static QuotaSummary FetchCurrentQuota()
         {
-            public string ClientId;
-            public string ClientSecret;
-        }
+            string executable = FindAgyExe();
+            if (executable == null)
+                return new QuotaSummary { Text = "未找到 Antigravity CLI（需要 agy 1.5.22 或以上）" };
 
-        private static readonly object OAuthLock = new object();
-        private static List<OAuthClientPair> _cachedClients;
-
-        static QuotaHelper()
-        {
-            try
+            var output = new StringBuilder();
+            var errors = new StringBuilder();
+            using (var process = new Process())
             {
-                // Enable TLS 1.2 on .NET Framework 4.x
-                ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;
+                process.StartInfo = new ProcessStartInfo(executable, "usage --json")
+                {
+                    WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    StandardOutputEncoding = Encoding.UTF8,
+                    StandardErrorEncoding = Encoding.UTF8
+                };
+                process.OutputDataReceived += (sender, args) => output.AppendLine(args.Data);
+                process.ErrorDataReceived += (sender, args) => errors.AppendLine(args.Data);
+                process.Start();
+                process.StandardInput.Close();
+                process.BeginOutputReadLine();
+                process.BeginErrorReadLine();
+                if (!process.WaitForExit(60000))
+                {
+                    try { process.Kill(); } catch (InvalidOperationException) { }
+                    return new QuotaSummary { Text = "查询超时，请检查网络后重试" };
+                }
+                process.WaitForExit();
+
+                if (process.ExitCode != 0)
+                    return QueryFailure(errors.ToString() + output.ToString());
+
+                return ParseUsage(output.ToString());
             }
-            catch { }
         }
 
         private static string FindAgyExe()
@@ -829,442 +921,103 @@ namespace AgySwitcher
             {
                 try
                 {
-                    string candidate = Path.Combine(dir.Trim(), "agy.exe");
-                    if (File.Exists(candidate)) return candidate;
+                    string candidate = Path.Combine(dir.Trim().Trim('"'), "agy.exe");
+                    if (Path.IsPathRooted(candidate) && File.Exists(candidate)) return candidate;
                 }
-                catch { }
+                catch (ArgumentException) { }
             }
             return null;
         }
 
-        private static List<OAuthClientPair> GetOAuthClients()
+        private static QuotaSummary QueryFailure(string error)
         {
-            lock (OAuthLock)
-            {
-                if (_cachedClients != null) return _cachedClients;
-                var pairs = new List<OAuthClientPair>();
-                try
-                {
-                    string agyExe = FindAgyExe();
-                    if (!string.IsNullOrEmpty(agyExe) && File.Exists(agyExe))
-                    {
-                        byte[] bytes = File.ReadAllBytes(agyExe);
-                        string text = Encoding.ASCII.GetString(bytes);
-
-                        var cids = new List<string>();
-                        foreach (Match m in Regex.Matches(text, @"[0-9]{10,15}-[a-z0-9]{20,40}\.apps\.googleusercontent\.com"))
-                        {
-                            if (!cids.Contains(m.Value)) cids.Add(m.Value);
-                        }
-                        // Prioritize known Antigravity client id first
-                        cids = cids
-                            .OrderByDescending(c => c.StartsWith("1071006060591-", StringComparison.Ordinal))
-                            .ToList();
-
-                        var secs = new List<string>();
-                        foreach (Match m in Regex.Matches(text, @"GOCSPX-[A-Za-z0-9_\-]{28}"))
-                        {
-                            if (!secs.Contains(m.Value)) secs.Add(m.Value);
-                        }
-
-                        foreach (string cid in cids)
-                        {
-                            foreach (string sec in secs)
-                            {
-                                pairs.Add(new OAuthClientPair { ClientId = cid, ClientSecret = sec });
-                            }
-                        }
-                    }
-                }
-                catch { }
-                _cachedClients = pairs;
-                return _cachedClients;
-            }
+            string text = "官方 CLI 查询失败，请检查 Antigravity 登录和网络";
+            if (Regex.IsMatch(error, @"\b(403|forbidden|permission_denied)\b", RegexOptions.IgnoreCase))
+                text = "Google 拒绝额度查询 (403)，请检查当前账号权限";
+            else if (Regex.IsMatch(error, @"\b(401|invalid_grant|unauthenticated)\b", RegexOptions.IgnoreCase))
+                text = "当前登录已失效，请在 Antigravity 重新登录";
+            return new QuotaSummary { Text = text };
         }
 
-        private static string HttpPostJson(string url, string bearerToken, string jsonBody, out int statusCode)
+        private static object Field(object value, string name)
         {
-            statusCode = 0;
-            var req = (HttpWebRequest)WebRequest.Create(url);
-            req.Method = "POST";
-            req.Timeout = 10000;
-            req.ReadWriteTimeout = 10000;
-            req.ContentType = "application/json";
-            req.UserAgent = "antigravity/2.35.2 windows/amd64";
-            if (!string.IsNullOrEmpty(bearerToken))
-            {
-                req.Headers["Authorization"] = "Bearer " + bearerToken;
-            }
-            byte[] data = Encoding.UTF8.GetBytes(jsonBody ?? "{}");
-            req.ContentLength = data.Length;
-            using (var stream = req.GetRequestStream())
-            {
-                stream.Write(data, 0, data.Length);
-            }
-            try
-            {
-                using (var resp = (HttpWebResponse)req.GetResponse())
-                {
-                    statusCode = (int)resp.StatusCode;
-                    using (var reader = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
-                    {
-                        return reader.ReadToEnd();
-                    }
-                }
-            }
-            catch (WebException wex)
-            {
-                var errResp = wex.Response as HttpWebResponse;
-                if (errResp != null)
-                {
-                    statusCode = (int)errResp.StatusCode;
-                }
-                throw;
-            }
+            var map = value as Dictionary<string, object>;
+            object result;
+            return map != null && map.TryGetValue(name, out result) ? result : null;
         }
 
-        private static string RefreshAccessToken(string refreshToken, out string error)
+        public static QuotaSummary ParseUsage(string json)
         {
-            error = null;
-            if (string.IsNullOrEmpty(refreshToken))
-            {
-                error = "缺少 refresh_token";
-                return null;
-            }
+            var response = new JavaScriptSerializer().DeserializeObject(json);
+            if (!string.Equals(Field(response, "status") as string, "SUCCESS", StringComparison.OrdinalIgnoreCase))
+                return QueryFailure(json);
 
-            var clients = GetOAuthClients();
-            if (clients.Count == 0)
-            {
-                error = "未找到 agy.exe 以获取 OAuth 客户端参数";
-                return null;
-            }
+            var groups = Field(Field(Field(response, "command"), "data"), "groups") as object[];
+            if (groups == null)
+                return new QuotaSummary { Text = "Gemini 额度数据不可用，请检查 CLI 登录方式" };
 
-            foreach (var pair in clients)
+            var summary = new QuotaSummary { Success = true };
+            foreach (var group in groups)
             {
-                try
+                string name = Field(group, "name") as string ?? "";
+                var buckets = Field(group, "buckets") as object[];
+                if (buckets == null) continue;
+
+                foreach (var bucket in buckets)
                 {
-                    string form = string.Format(
-                        "client_id={0}&client_secret={1}&refresh_token={2}&grant_type=refresh_token",
-                        Uri.EscapeDataString(pair.ClientId),
-                        Uri.EscapeDataString(pair.ClientSecret),
-                        Uri.EscapeDataString(refreshToken));
-                    var req = (HttpWebRequest)WebRequest.Create("https://oauth2.googleapis.com/token");
-                    req.Method = "POST";
-                    req.Timeout = 8000;
-                    req.ContentType = "application/x-www-form-urlencoded";
-                    byte[] bodyBytes = Encoding.ASCII.GetBytes(form);
-                    req.ContentLength = bodyBytes.Length;
-                    using (var s = req.GetRequestStream())
+                    string id = Field(bucket, "id") as string ?? "";
+                    bool isGemini = id.Length > 0
+                        ? Regex.IsMatch(id, @"^gemini(?:[-_]|$)", RegexOptions.IgnoreCase)
+                        : Regex.IsMatch(name, @"^gemini(?:\s|$)", RegexOptions.IgnoreCase);
+                    if (!isGemini) continue;
+
+                    var value = Field(bucket, "remaining_fraction");
+                    double fraction;
+                    if (value == null ||
+                        !double.TryParse(Convert.ToString(value, CultureInfo.InvariantCulture),
+                            NumberStyles.Float, CultureInfo.InvariantCulture, out fraction) ||
+                        !(fraction >= 0 && fraction <= 1))
+                        continue;
+
+                    string window = (Field(bucket, "window") as string ?? "").ToLowerInvariant();
+                    string reset = Field(bucket, "reset_time") as string;
+                    if (window == "5h" && (!summary.FiveHourFraction.HasValue ||
+                        fraction < summary.FiveHourFraction.Value))
                     {
-                        s.Write(bodyBytes, 0, bodyBytes.Length);
+                        summary.FiveHourFraction = fraction;
+                        summary.FiveHourReset = reset;
                     }
-                    using (var resp = (HttpWebResponse)req.GetResponse())
-                    using (var reader = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                    else if ((window == "weekly" || window == "week") &&
+                        (!summary.WeeklyFraction.HasValue || fraction < summary.WeeklyFraction.Value))
                     {
-                        var dict = SwitcherCore.Json.DeserializeObject(reader.ReadToEnd()) as Dictionary<string, object>;
-                        if (dict != null && dict.ContainsKey("access_token"))
-                        {
-                            string tok = dict["access_token"] as string;
-                            if (!string.IsNullOrEmpty(tok))
-                            {
-                                // Keep working pair first for subsequent calls
-                                lock (OAuthLock)
-                                {
-                                    _cachedClients = new List<OAuthClientPair> { pair };
-                                }
-                                return tok;
-                            }
-                        }
+                        summary.WeeklyFraction = fraction;
+                        summary.WeeklyReset = reset;
                     }
                 }
-                catch (WebException wex)
-                {
-                    var errResp = wex.Response as HttpWebResponse;
-                    if (errResp != null && (int)errResp.StatusCode == 400)
-                    {
-                        error = "refresh_token 已失效";
-                    }
-                }
-                catch { }
             }
 
-            if (error == null) error = "Token 刷新失败";
-            return null;
+            summary.Text = "5 小时 " + FormatFraction(summary.FiveHourFraction)
+                + "  |  周额度 " + FormatFraction(summary.WeeklyFraction);
+            summary.TooltipText = "Gemini 5 小时：" + FormatWindow(summary.FiveHourFraction, summary.FiveHourReset)
+                + "\nGemini 周额度：" + FormatWindow(summary.WeeklyFraction, summary.WeeklyReset);
+            return summary;
         }
 
-        private static string FormatResetTime(string isoUtc)
+        private static string FormatFraction(double? fraction)
         {
-            if (string.IsNullOrEmpty(isoUtc)) return "";
-            DateTime dt;
-            if (DateTime.TryParse(isoUtc, null, System.Globalization.DateTimeStyles.RoundtripKind, out dt))
-            {
-                DateTime local = dt.ToLocalTime();
-                if (local.Date == DateTime.Now.Date)
-                {
-                    return local.ToString("HH:mm");
-                }
-                return local.ToString("MM-dd HH:mm");
-            }
-            return "";
+            return fraction.HasValue ? fraction.Value.ToString("0.#%") : "暂无数据";
         }
 
-        private static string FormatGroup(string label, double? minFrac, string resetIso)
+        private static string FormatWindow(double? fraction, string reset)
         {
-            if (!minFrac.HasValue) return null;
-            int pct = (int)Math.Round(Math.Max(0.0, Math.Min(1.0, minFrac.Value)) * 100.0);
-            string reset = FormatResetTime(resetIso);
-            string status = pct <= 0 ? "0% 已耗尽" : pct + "%";
-            if (!string.IsNullOrEmpty(reset))
+            DateTimeOffset time;
+            string remaining = FormatFraction(fraction);
+            if (fraction.HasValue && DateTimeOffset.TryParse(reset, CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal, out time) && time.Year > 1970)
             {
-                return string.Format("{0} {1} ({2}重置)", label, status, reset);
+                return remaining + " · " + time.ToLocalTime().ToString("MM-dd HH:mm") + " 重置";
             }
-            return string.Format("{0} {1}", label, status);
-        }
-
-        public static QuotaSummary FetchProfileQuota(CredProfile profile)
-        {
-            try
-            {
-                if (profile == null || string.IsNullOrEmpty(profile.EncryptedBlob))
-                {
-                    return new QuotaSummary { Success = false, Text = "额度：无凭证数据" };
-                }
-
-                byte[] raw = ProtectedData.Unprotect(
-                    Convert.FromBase64String(profile.EncryptedBlob),
-                    null,
-                    DataProtectionScope.CurrentUser);
-                string jsonText = Encoding.UTF8.GetString(raw);
-                var root = SwitcherCore.Json.DeserializeObject(jsonText) as Dictionary<string, object>;
-                if (root == null || !root.ContainsKey("token"))
-                {
-                    return new QuotaSummary { Success = false, Text = "额度：未识别的凭证格式" };
-                }
-
-                var tokenObj = root["token"] as Dictionary<string, object>;
-                if (tokenObj == null)
-                {
-                    return new QuotaSummary { Success = false, Text = "额度：Token 字段为空" };
-                }
-
-                string accessToken = tokenObj.ContainsKey("access_token") ? tokenObj["access_token"] as string : null;
-                string refreshToken = tokenObj.ContainsKey("refresh_token") ? tokenObj["refresh_token"] as string : null;
-                string expiryStr = tokenObj.ContainsKey("expiry") ? tokenObj["expiry"] as string : null;
-
-                bool needRefresh = string.IsNullOrEmpty(accessToken);
-                if (!needRefresh && !string.IsNullOrEmpty(expiryStr))
-                {
-                    DateTime exp;
-                    if (DateTime.TryParse(expiryStr, null, System.Globalization.DateTimeStyles.RoundtripKind, out exp))
-                    {
-                        if (DateTime.UtcNow.AddMinutes(2) >= exp.ToUniversalTime())
-                        {
-                            needRefresh = true;
-                        }
-                    }
-                }
-
-                if (needRefresh)
-                {
-                    string err;
-                    string refreshed = RefreshAccessToken(refreshToken, out err);
-                    if (string.IsNullOrEmpty(refreshed))
-                    {
-                        return new QuotaSummary { Success = false, Text = "额度：" + (err ?? "刷新失败") };
-                    }
-                    accessToken = refreshed;
-                }
-
-                string summaryText = null;
-                int code;
-                try
-                {
-                    summaryText = HttpPostJson(
-                        "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
-                        accessToken,
-                        "{\"project\":\"aicode-consumers\"}",
-                        out code);
-                }
-                catch (WebException)
-                {
-                    string err;
-                    string refreshed = RefreshAccessToken(refreshToken, out err);
-                    if (string.IsNullOrEmpty(refreshed))
-                    {
-                        return new QuotaSummary { Success = false, Text = "额度：查询失败（请检查网络/代理）" };
-                    }
-                    accessToken = refreshed;
-                    summaryText = HttpPostJson(
-                        "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
-                        accessToken,
-                        "{\"project\":\"aicode-consumers\"}",
-                        out code);
-                }
-
-                double? gem5h = null;
-                string gem5hReset = null;
-                double? gemWeek = null;
-                string gemWeekReset = null;
-                double? claude5h = null;
-                string claude5hReset = null;
-                double? claudeWeek = null;
-                string claudeWeekReset = null;
-
-                var summaryDict = SwitcherCore.Json.DeserializeObject(summaryText) as Dictionary<string, object>;
-                if (summaryDict != null && summaryDict.ContainsKey("groups"))
-                {
-                    var groups = summaryDict["groups"] as object[];
-                    if (groups != null)
-                    {
-                        foreach (var gObj in groups)
-                        {
-                            var gDict = gObj as Dictionary<string, object>;
-                            if (gDict == null || !gDict.ContainsKey("buckets")) continue;
-                            string gName = gDict.ContainsKey("displayName") ? (gDict["displayName"] as string ?? "") : "";
-                            bool isGeminiGroup = gName.IndexOf("Gemini", StringComparison.OrdinalIgnoreCase) >= 0;
-                            bool isClaudeGroup = gName.IndexOf("Claude", StringComparison.OrdinalIgnoreCase) >= 0;
-
-                            var buckets = gDict["buckets"] as object[];
-                            if (buckets == null) continue;
-                            foreach (var bObj in buckets)
-                            {
-                                var bDict = bObj as Dictionary<string, object>;
-                                if (bDict == null) continue;
-                                string bucketId = bDict.ContainsKey("bucketId") ? (bDict["bucketId"] as string ?? "") : "";
-                                string win = bDict.ContainsKey("window") ? (bDict["window"] as string ?? "") : "";
-                                if (!bDict.ContainsKey("remainingFraction") || bDict["remainingFraction"] == null) continue;
-                                double frac = Convert.ToDouble(bDict["remainingFraction"]);
-                                string reset = bDict.ContainsKey("resetTime") ? bDict["resetTime"] as string : null;
-
-                                bool isGem = isGeminiGroup || bucketId.StartsWith("gemini-", StringComparison.OrdinalIgnoreCase);
-                                bool is3p = isClaudeGroup || bucketId.StartsWith("3p-", StringComparison.OrdinalIgnoreCase);
-
-                                if (isGem)
-                                {
-                                    if (string.Equals(win, "5h", StringComparison.OrdinalIgnoreCase))
-                                    {
-                                        gem5h = frac; gem5hReset = reset;
-                                    }
-                                    else if (string.Equals(win, "weekly", StringComparison.OrdinalIgnoreCase))
-                                    {
-                                        gemWeek = frac; gemWeekReset = reset;
-                                    }
-                                }
-                                else if (is3p)
-                                {
-                                    if (string.Equals(win, "5h", StringComparison.OrdinalIgnoreCase))
-                                    {
-                                        claude5h = frac; claude5hReset = reset;
-                                    }
-                                    else if (string.Equals(win, "weekly", StringComparison.OrdinalIgnoreCase))
-                                    {
-                                        claudeWeek = frac; claudeWeekReset = reset;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Fallback to fetchAvailableModels if Gemini 5h not present in summary
-                if (!gem5h.HasValue)
-                {
-                    try
-                    {
-                        int mCode;
-                        string respText = HttpPostJson(
-                            "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
-                            accessToken,
-                            "{}",
-                            out mCode);
-                        var respDict = SwitcherCore.Json.DeserializeObject(respText) as Dictionary<string, object>;
-                        var models = (respDict != null && respDict.ContainsKey("models"))
-                            ? respDict["models"] as Dictionary<string, object>
-                            : null;
-                        if (models != null)
-                        {
-                            foreach (var kv in models)
-                            {
-                                string modelId = kv.Key ?? "";
-                                if (modelId.StartsWith("tab_", StringComparison.OrdinalIgnoreCase)) continue;
-                                if (modelId.IndexOf("gemini", StringComparison.OrdinalIgnoreCase) < 0) continue;
-                                var mDict = kv.Value as Dictionary<string, object>;
-                                var qDict = (mDict != null && mDict.ContainsKey("quotaInfo")) ? mDict["quotaInfo"] as Dictionary<string, object> : null;
-                                if (qDict == null || !qDict.ContainsKey("remainingFraction") || qDict["remainingFraction"] == null) continue;
-                                double frac = Convert.ToDouble(qDict["remainingFraction"]);
-                                string reset = qDict.ContainsKey("resetTime") ? qDict["resetTime"] as string : null;
-                                if (!gem5h.HasValue || frac < gem5h.Value)
-                                {
-                                    gem5h = frac;
-                                    gem5hReset = reset;
-                                }
-                            }
-                        }
-                    }
-                    catch { }
-                }
-
-                Func<double?, string, string> fmtVal = (v, resetIso) =>
-                {
-                    if (!v.HasValue) return "--";
-                    int p = (int)Math.Round(Math.Max(0.0, Math.Min(1.0, v.Value)) * 100.0);
-                    string r = FormatResetTime(resetIso);
-                    if (!string.IsNullOrEmpty(r))
-                    {
-                        // For weekly reset like "12-03 15:29", keep compact "12-03" in main line if space matters
-                        if (r.Length > 5 && r.IndexOf(' ') > 0) r = r.Substring(0, r.IndexOf(' '));
-                        return p + "%(" + r + ")";
-                    }
-                    return p + "%";
-                };
-
-                var lineParts = new List<string>();
-                if (gem5h.HasValue || gemWeek.HasValue)
-                {
-                    lineParts.Add(string.Format("G: {0} · 周{1}", fmtVal(gem5h, gem5hReset), fmtVal(gemWeek, gemWeekReset)));
-                }
-                if (claude5h.HasValue || claudeWeek.HasValue)
-                {
-                    lineParts.Add(string.Format("C: {0} · {1}", fmtVal(claude5h, claude5hReset), fmtVal(claudeWeek, claudeWeekReset)));
-                }
-
-                if (lineParts.Count == 0)
-                {
-                    return new QuotaSummary { Success = true, Text = "暂无可统计额度" };
-                }
-
-                var tips = new List<string>();
-                if (gem5h.HasValue) tips.Add("Gemini 5h (外环): " + FormatGroup("", gem5h, gem5hReset).Trim());
-                if (gemWeek.HasValue) tips.Add("Gemini 周 (内环): " + FormatGroup("", gemWeek, gemWeekReset).Trim());
-                if (claude5h.HasValue) tips.Add("Claude 5h: " + FormatGroup("", claude5h, claude5hReset).Trim());
-                if (claudeWeek.HasValue) tips.Add("Claude 周: " + FormatGroup("", claudeWeek, claudeWeekReset).Trim());
-
-                bool g5Zero = gem5h.HasValue && gem5h.Value <= 0.005;
-                bool gwZero = gemWeek.HasValue && gemWeek.Value <= 0.005;
-                bool c5Zero = claude5h.HasValue && claude5h.Value <= 0.005;
-                bool cwZero = claudeWeek.HasValue && claudeWeek.Value <= 0.005;
-                bool anyZero = g5Zero || gwZero || c5Zero || cwZero;
-                bool allZero = (!gem5h.HasValue || g5Zero) && (!gemWeek.HasValue || gwZero) && (!claude5h.HasValue || c5Zero) && (!claudeWeek.HasValue || cwZero);
-
-                return new QuotaSummary
-                {
-                    Success = true,
-                    HasExhausted = anyZero,
-                    AllExhausted = allZero,
-                    GeminiFraction = gem5h,
-                    GeminiReset = gem5hReset,
-                    FiveHourFraction = gem5h,
-                    FiveHourReset = gem5hReset,
-                    WeeklyFraction = gemWeek,
-                    WeeklyReset = gemWeekReset,
-                    Text = string.Join("  |  ", lineParts.ToArray()),
-                    TooltipText = string.Join("\n", tips.ToArray())
-                };
-            }
-            catch (Exception ex)
-            {
-                return new QuotaSummary { Success = false, Text = "额度：查询异常 (" + ex.Message + ")" };
-            }
+            return remaining;
         }
     }
 
@@ -1296,9 +1049,10 @@ namespace AgySwitcher
         private System.Windows.Forms.Timer _statusTimer;
         private System.Windows.Forms.Timer _resizeTimer;
         private Button _btnRefreshQuota;
-        private int _quotaRefreshingCount;
-        private readonly Dictionary<string, QuotaSummary> _quotaCache =
-            new Dictionary<string, QuotaSummary>(StringComparer.OrdinalIgnoreCase);
+        private Label _lblGeminiQuota;
+        private QuotaRingControl _geminiQuotaRing;
+        private bool _quotaRefreshPending;
+        private int _quotaGeneration;
         private readonly ToolTip _quotaToolTip = new ToolTip();
 
         public MainForm()
@@ -1344,7 +1098,7 @@ namespace AgySwitcher
             _statusTimer.Tick += (s, e) => UpdateProcessStatus();
             _statusTimer.Start();
 
-            Shown += (s, e) => RefreshAllQuotasAsync();
+            Shown += (s, e) => RefreshGeminiQuotaAsync();
         }
 
         private int S(int px)
@@ -1397,14 +1151,14 @@ namespace AgySwitcher
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
-            // Top Header (2 clean rows: status row + action toolbar)
+            // Status, actions and current-session Gemini quota
             var topHeader = new TableLayoutPanel
             {
                 Dock = DockStyle.Top,
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 ColumnCount = 1,
-                RowCount = 2,
+                RowCount = 3,
                 BackColor = Color.White,
                 Padding = new Padding(S(14), S(10), S(14), S(10)),
                 Margin = Padding.Empty
@@ -1473,15 +1227,34 @@ namespace AgySwitcher
                 SetFooter("已尝试关闭 Antigravity 进程。", false);
             });
             var btnShortcut = MakeButton("生成一键快捷方式", false, (s, e) => CreateQuickSwitchShortcuts());
-            _btnRefreshQuota = MakeButton("刷新额度", false, (s, e) => RefreshAllQuotasAsync());
+            _btnRefreshQuota = MakeButton("刷新 Gemini 额度", false, (s, e) => RefreshGeminiQuotaAsync());
 
             actionRow.Controls.Add(btnNext);
             actionRow.Controls.Add(_btnKillApp);
             actionRow.Controls.Add(btnShortcut);
             actionRow.Controls.Add(_btnRefreshQuota);
 
+            var quotaRow = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                WrapContents = false,
+                Margin = new Padding(0, S(6), 0, 0)
+            };
+            _geminiQuotaRing = new QuotaRingControl(_dpiScale) { Margin = new Padding(0, 0, S(10), 0) };
+            _lblGeminiQuota = new Label
+            {
+                AutoSize = true,
+                Anchor = AnchorStyles.Left,
+                Margin = Padding.Empty,
+                Text = "当前登录的 Gemini 额度"
+            };
+            quotaRow.Controls.Add(_geminiQuotaRing);
+            quotaRow.Controls.Add(_lblGeminiQuota);
+
             topHeader.Controls.Add(statusRow, 0, 0);
             topHeader.Controls.Add(actionRow, 0, 1);
+            topHeader.Controls.Add(quotaRow, 0, 2);
 
             // Middle scrollable list
             _profilePanel = new BufferedFlowLayoutPanel
@@ -1798,13 +1571,12 @@ namespace AgySwitcher
                         Dock = DockStyle.Top,
                         AutoSize = true,
                         AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                        ColumnCount = 3,
+                        ColumnCount = 2,
                         RowCount = 1,
                         Padding = new Padding(S(12), S(10), S(12), S(12)),
                         Margin = Padding.Empty,
                         BackColor = Color.Transparent
                     };
-                    inner.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
                     inner.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
                     inner.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
                     inner.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -1815,11 +1587,10 @@ namespace AgySwitcher
                         AutoSize = true,
                         AutoSizeMode = AutoSizeMode.GrowAndShrink,
                         ColumnCount = 1,
-                        RowCount = 4,
+                        RowCount = 3,
                         Margin = Padding.Empty
                     };
                     textStack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-                    textStack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
                     textStack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
                     textStack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
                     textStack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -1842,40 +1613,6 @@ namespace AgySwitcher
                         Margin = new Padding(0, 0, 0, S(3))
                     };
 
-                    QuotaSummary qSummary;
-                    _quotaCache.TryGetValue(name, out qSummary);
-                    string quotaText = qSummary != null ? qSummary.Text : "点击「刷新额度」查看 5h 与周额度";
-                    Color quotaColor = Color.FromArgb(100, 116, 139);
-                    if (qSummary != null && !qSummary.IsLoading)
-                    {
-                        if (!qSummary.Success)
-                        {
-                            quotaColor = Color.FromArgb(180, 83, 9);
-                        }
-                        else if (qSummary.AllExhausted)
-                        {
-                            quotaColor = Color.FromArgb(220, 38, 38);
-                        }
-                        else if (qSummary.HasExhausted)
-                        {
-                            quotaColor = Color.FromArgb(217, 119, 6);
-                        }
-                        else
-                        {
-                            quotaColor = Color.FromArgb(22, 163, 74);
-                        }
-                    }
-
-                    var lblQuota = new Label
-                    {
-                        Text = quotaText,
-                        ForeColor = quotaColor,
-                        Font = new Font("Microsoft YaHei UI", 8.5F, (qSummary != null && qSummary.HasExhausted) ? FontStyle.Bold : FontStyle.Regular),
-                        AutoSize = true,
-                        AutoEllipsis = true,
-                        Margin = new Padding(0, 0, 0, S(3))
-                    };
-
                     var lblMeta = new Label
                     {
                         Text = metaLine,
@@ -1887,20 +1624,7 @@ namespace AgySwitcher
 
                     textStack.Controls.Add(lblTitle, 0, 0);
                     textStack.Controls.Add(lblEmail, 0, 1);
-                    textStack.Controls.Add(lblQuota, 0, 2);
-                    textStack.Controls.Add(lblMeta, 0, 3);
-
-                    var ring = new QuotaRingControl(_dpiScale)
-                    {
-                        Anchor = AnchorStyles.Left,
-                        Margin = new Padding(0, 0, S(12), 0)
-                    };
-                    ring.SetState(qSummary, isCurrent);
-                    string tip = (qSummary != null && !string.IsNullOrEmpty(qSummary.TooltipText))
-                        ? qSummary.TooltipText
-                        : "外环：5h 额度  |  内环：周额度\n点击顶部「刷新额度」更新";
-                    _quotaToolTip.SetToolTip(ring, tip);
-                    _quotaToolTip.SetToolTip(lblQuota, tip);
+                    textStack.Controls.Add(lblMeta, 0, 2);
 
                     string targetFile = file;
                     string profileName = name;
@@ -1915,21 +1639,41 @@ namespace AgySwitcher
                         Margin = new Padding(S(10), 0, 0, 0)
                     };
                     var btnEdit = MakeButton("编辑", false, (s, e) => EditRemarkAndEmail(profileName, targetFile));
+                    var btnDelete = MakeButton("删除", false, (s, e) => DeleteProfile(profileName, displayTitle));
                     var btnSwitch = MakeButton("切换并重启", !isCurrent, (s, e) => SwitchToProfile(profileName));
                     btnSwitch.Margin = Padding.Empty;
 
                     btnBox.Controls.Add(btnEdit);
+                    btnBox.Controls.Add(btnDelete);
                     btnBox.Controls.Add(btnSwitch);
 
-                    inner.Controls.Add(ring, 0, 0);
-                    inner.Controls.Add(textStack, 1, 0);
-                    inner.Controls.Add(btnBox, 2, 0);
+                    inner.Controls.Add(textStack, 0, 0);
+                    inner.Controls.Add(btnBox, 1, 0);
                     card.Controls.Add(inner);
                     _profilePanel.Controls.Add(card);
                 }
             }
 
             _profilePanel.ResumeLayout();
+        }
+
+        private void DeleteProfile(string profileName, string displayTitle)
+        {
+            var confirmed = MessageBox.Show(this, "删除快照「" + displayTitle + "」？当前登录保留。",
+                "删除账号快照", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+            if (confirmed != DialogResult.Yes) return;
+
+            try
+            {
+                _config = SwitcherCore.DeleteProfile(profileName);
+                _txtNewName.Text = SwitcherCore.SuggestNextProfileId();
+                RefreshProfiles();
+                SetFooter("已删除快照：" + displayTitle, false);
+            }
+            catch (Exception ex)
+            {
+                SetFooter("删除失败：" + ex.Message, true);
+            }
         }
 
         private void EditRemarkAndEmail(string profileName, string filePath)
@@ -2018,7 +1762,7 @@ namespace AgySwitcher
                 progress =>
                 {
                     SetFooter(progress, false);
-                    Application.DoEvents();
+                    _lblFooter.Update();
                 },
                 out msg);
 
@@ -2026,6 +1770,8 @@ namespace AgySwitcher
             {
                 _lastCapturedLaunch = null;
                 RefreshProfiles();
+                _quotaGeneration++;
+                RefreshGeminiQuotaAsync();
             }
             SetFooter(msg, !ok);
             UpdateProcessStatus();
@@ -2046,26 +1792,19 @@ namespace AgySwitcher
                 return;
             }
 
-            if (SwitcherCore.GetAntigravityProcesses().Count > 0)
-            {
-                var res = MessageBox.Show(
-                    "检测到 Antigravity 仍在运行，建议先关闭后再保存。\n是否现在自动关闭客户端并保存？",
-                    "确认",
-                    MessageBoxButtons.YesNo,
-                    MessageBoxIcon.Question);
-                if (res != DialogResult.Yes) return;
-                var captured = LaunchHelper.CaptureRunningMainProcess();
-                if (captured != null) _lastCapturedLaunch = captured;
-                SwitcherCore.CloseAntigravityProcesses();
-                UpdateProcessStatus();
-            }
-
             try
             {
-                var cred = WinCredHelper.ReadGeneric(SwitcherCore.TargetName);
-                if (cred == null)
+                if (File.Exists(SwitcherCore.GetProfileFilePath(name)))
                 {
-                    SetFooter("未在凭据管理器中找到目标：" + SwitcherCore.TargetName, true);
+                    SetFooter("编号已存在，请使用新的快照编号。", true);
+                    return;
+                }
+
+                string credentialTarget;
+                var cred = SwitcherCore.ReadCurrentCredential(out credentialTarget);
+                if (cred == null || cred.Blob.Length == 0)
+                {
+                    SetFooter("未找到 Antigravity 登录凭据。请在当前 Windows 用户下登录客户端后重试。", true);
                     return;
                 }
 
@@ -2078,11 +1817,11 @@ namespace AgySwitcher
                     EncryptedBlob = Convert.ToBase64String(protectedBytes),
                     SavedAt = DateTime.Now.ToString("s"),
                     Email = detectedEmail,
-                    Remark = remark
+                    Remark = remark,
+                    CredentialTarget = credentialTarget
                 };
 
-                string outFile = SwitcherCore.GetProfileFilePath(name);
-                File.WriteAllText(outFile, SwitcherCore.Json.Serialize(payload), Encoding.UTF8);
+                SwitcherCore.SaveNewProfile(name, payload);
 
                 _config.LastActiveProfile = name;
                 SwitcherCore.SaveConfig(_config);
@@ -2104,72 +1843,54 @@ namespace AgySwitcher
             _lblFooter.ForeColor = isError ? Color.Crimson : Color.FromArgb(22, 163, 74);
         }
 
-        private void RefreshAllQuotasAsync()
+        private void RefreshGeminiQuotaAsync()
         {
-            if (_quotaRefreshingCount > 0) return;
+            if (_quotaRefreshPending) return;
+            _quotaRefreshPending = true;
+            int generation = _quotaGeneration;
+            _btnRefreshQuota.Enabled = false;
+            ShowGeminiQuota(new QuotaSummary { IsLoading = true, Text = "查询中…" });
 
-            var names = SwitcherCore.GetSortedProfileNames();
-            if (names.Count == 0)
+            ThreadPool.QueueUserWorkItem(_ =>
             {
-                SetFooter("暂无可查询的账号快照。", false);
-                return;
-            }
-
-            _quotaRefreshingCount = names.Count;
-            if (_btnRefreshQuota != null)
-            {
-                _btnRefreshQuota.Enabled = false;
-                _btnRefreshQuota.Text = "查询中...";
-            }
-            SetFooter("正在并发查询各账号额度...", false);
-
-            foreach (var name in names)
-            {
-                _quotaCache[name] = new QuotaSummary { IsLoading = true, Text = "额度：查询中..." };
-            }
-            RefreshProfiles();
-
-            foreach (var name in names)
-            {
-                string profileName = name;
-                ThreadPool.QueueUserWorkItem(_ =>
+                QuotaSummary result;
+                try
                 {
-                    QuotaSummary result;
-                    try
-                    {
-                        string file = SwitcherCore.GetProfileFilePath(profileName);
-                        var data = SwitcherCore.Json.Deserialize<CredProfile>(File.ReadAllText(file, Encoding.UTF8));
-                        result = QuotaHelper.FetchProfileQuota(data);
-                    }
-                    catch (Exception ex)
-                    {
-                        result = new QuotaSummary { Success = false, Text = "额度：读取失败 (" + ex.Message + ")" };
-                    }
+                    result = QuotaHelper.FetchCurrentQuota();
+                }
+                catch (Exception)
+                {
+                    result = new QuotaSummary { Text = "无法读取官方 CLI 的额度结果" };
+                }
 
-                    if (IsDisposed || !IsHandleCreated) return;
-                    try
+                if (IsDisposed || !IsHandleCreated) return;
+                try
+                {
+                    BeginInvoke((Action)(() =>
                     {
-                        BeginInvoke((Action)(() =>
+                        _quotaRefreshPending = false;
+                        if (generation != _quotaGeneration)
                         {
-                            if (IsDisposed) return;
-                            _quotaCache[profileName] = result;
-                            _quotaRefreshingCount = Math.Max(0, _quotaRefreshingCount - 1);
-                            RefreshProfiles();
-                            if (_quotaRefreshingCount == 0)
-                            {
-                                if (_btnRefreshQuota != null)
-                                {
-                                    _btnRefreshQuota.Enabled = true;
-                                    _btnRefreshQuota.Text = "刷新额度";
-                                }
-                                SetFooter("已完成所有账号额度查询。", false);
-                            }
-                        }));
-                    }
-                    catch { }
-                });
-            }
+                            RefreshGeminiQuotaAsync();
+                            return;
+                        }
+                        _btnRefreshQuota.Enabled = true;
+                        ShowGeminiQuota(result);
+                    }));
+                }
+                catch (InvalidOperationException) { }
+            });
         }
+
+        private void ShowGeminiQuota(QuotaSummary result)
+        {
+            _geminiQuotaRing.SetState(result);
+            _lblGeminiQuota.Text = "当前登录 · Gemini\n" + result.Text;
+            string tooltip = result.TooltipText ?? result.Text;
+            _quotaToolTip.SetToolTip(_geminiQuotaRing, tooltip);
+            _quotaToolTip.SetToolTip(_lblGeminiQuota, tooltip);
+        }
+
     }
 
     internal static class Program
